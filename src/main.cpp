@@ -217,7 +217,7 @@ private:
         std::unique_lock lock(jobs_mutex_);
         const DWORD thread = GetWindowThreadProcessId(foreground, nullptr);
         GUITHREADINFO info{sizeof(info)};
-        const HWND focus = thread && GetGUIThreadInfo(thread, &info) && info.hwndFocus ? info.hwndFocus : foreground;
+        const HWND focus = thread && GetGUIThreadInfo(thread, &info) ? info.hwndFocus : nullptr;
         // Храним не более одного ожидающего запроса; более новый заменяет ожидающий.
         job_ = Job{{foreground, now + 1500, window_, caps_active_, focus, settings_.language}, epoch};
         Trace(lshift::DiagnosticEvent::Gesture, lshift::DiagnosticReason::Accepted);
@@ -226,6 +226,7 @@ private:
     }
     void Worker(std::stop_token stop) {
         std::optional<HRESULT> apartment;
+        std::optional<lshift::TextSession> session;
         worker_started_.store(true);
 #if LSHIFT_DIAGNOSTICS
         const auto settings = lshift::SettingsPath();
@@ -280,11 +281,12 @@ private:
             if(!apartment) {
                 apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                 com_initialized_.store(SUCCEEDED(*apartment));
+                if(SUCCEEDED(*apartment)) session.emplace();
             }
             lshift::TextResult result;
             if(FAILED(*apartment)) result = {lshift::TextStatus::Failed, lshift::LocalizedText(lshift::StringId::StatusCouldNotInitializeWindowsTextAccess, current->request.language)};
             else {
-                try { result = lshift::ProcessText(current->request, valid); }
+                try { result = session->Process(current->request, valid); }
                 catch(...) { result = {lshift::TextStatus::Failed, lshift::LocalizedText(lshift::StringId::StatusTextOperationCancelledAfterAnError, current->request.language)}; }
             }
 #if LSHIFT_DIAGNOSTICS
@@ -312,6 +314,7 @@ private:
 #if LSHIFT_DIAGNOSTICS
         DrainDiagnostics(log);
 #endif
+        session.reset();
         if(apartment && SUCCEEDED(*apartment)) CoUninitialize();
         PostMessageW(window_, kWorkerStopped, 0, 0);
     }

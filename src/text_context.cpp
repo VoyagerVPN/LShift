@@ -6,6 +6,73 @@
 #include <limits>
 
 namespace lshift {
+namespace {
+constexpr int FastPrefixWindow = 128;
+constexpr int MaxPrefixWindow = 4096;
+
+[[nodiscard]] bool NeedsPrefixExpansion(std::wstring_view chunk) noexcept {
+    std::size_t end = chunk.size();
+    while (end > 0 && (chunk[end - 1] == L' ' || chunk[end - 1] == L'\t')) --end;
+    if (end == 0) return true;
+    for (std::size_t index = end; index > 0; --index) {
+        const wchar_t c = chunk[index - 1];
+        if (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n') return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool ReadBoundedTail(IUIAutomationTextRange* document,
+                                   IUIAutomationTextRange* anchor, int window,
+                                   std::wstring& out, bool& complete,
+                                   HRESULT& status) {
+    Microsoft::WRL::ComPtr<IUIAutomationTextRange> range;
+    status = anchor->Clone(&range);
+    if (FAILED(status) || !range) return false;
+    int moved = 0;
+    status = range->MoveEndpointByUnit(TextPatternRangeEndpoint_Start,
+                                       TextUnit_Character, -window, &moved);
+    if (FAILED(status)) return false;
+    int end_cmp = 0;
+    status = range->CompareEndpoints(TextPatternRangeEndpoint_End, anchor,
+                                     TextPatternRangeEndpoint_End, &end_cmp);
+    if (FAILED(status) || end_cmp != 0) {
+        status = E_UNEXPECTED;
+        return false;
+    }
+    int start_cmp = 0;
+    status = range->CompareEndpoints(TextPatternRangeEndpoint_Start, document,
+                                     TextPatternRangeEndpoint_Start, &start_cmp);
+    if (FAILED(status)) return false;
+    bool at_start = start_cmp <= 0;
+    if (start_cmp < 0) {
+        status = range->MoveEndpointByRange(TextPatternRangeEndpoint_Start,
+                                            document, TextPatternRangeEndpoint_Start);
+        if (FAILED(status)) return false;
+        at_start = true;
+    }
+    BSTR value = nullptr;
+    status = range->GetText(window + 1, &value);
+    if (FAILED(status)) {
+        SysFreeString(value);
+        return false;
+    }
+    const auto length = SysStringLen(value);
+    if (length > static_cast<UINT>(window)) {
+        SysFreeString(value);
+        status = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+        return false;
+    }
+    out.assign(value ? value : L"", length);
+    SysFreeString(value);
+    if (out.find(L'\0') != std::wstring::npos) {
+        status = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+        return false;
+    }
+    complete = at_start;
+    return true;
+}
+} // namespace
+
 bool WritableAutomationTarget(IUIAutomationTextRange* document,
     IUIAutomationTextRange* selection, std::wstring_view before_caret, bool logical_eof) {
     if (!document || !selection || before_caret.size() >= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
@@ -100,46 +167,84 @@ bool ReadAutomationContext(IUIAutomationTextRange* document,
     if(FAILED(context.status)) return false;
     if(start < 0) { context.status = HRESULT_FROM_WIN32(ERROR_INVALID_INDEX); return false; }
     if(collapsed != 0) { context.status = E_UNEXPECTED; return false; }
-    Microsoft::WRL::ComPtr<IUIAutomationTextRange> prefix, suffix;
-    // Character-перемещение у некоторых UIA-провайдеров покидает редактор.
-    // Клонируем только DocumentRange подтверждённого поля и ограничиваем его курсором.
-    context.stage = ContextStage::PrefixClone;
-    context.status = document->Clone(&prefix);
-    if(FAILED(context.status) || !prefix) return false;
-    context.stage = ContextStage::PrefixEnd;
-    context.status = prefix->MoveEndpointByRange(TextPatternRangeEndpoint_End,
-        selection, TextPatternRangeEndpoint_Start);
-    if(FAILED(context.status)) return false;
-    BSTR value = nullptr;
-    context.stage = ContextStage::PrefixRead;
-    constexpr UINT limit = 64 * 1024;
-    context.status = prefix->GetText(static_cast<int>(limit + 1), &value);
-    const auto length = SysStringLen(value);
-    if(SUCCEEDED(context.status) && length <= limit && end > 0) {
-        // Логический EOF может сравниваться после последнего текстового endpoint.
-        // Допускаем его только при точном равенстве всего префикса всему тексту поля.
-        BSTR document_text = nullptr;
-        context.status = document->GetText(static_cast<int>(limit + 1), &document_text);
-        const bool same_text = SUCCEEDED(context.status) && length == SysStringLen(document_text) &&
-            std::wstring_view(value ? value : L"", length) ==
-                std::wstring_view(document_text ? document_text : L"", SysStringLen(document_text));
-        SysFreeString(document_text);
-        if(!same_text) {
-            SysFreeString(value);
-            if(SUCCEEDED(context.status)) context.status = E_BOUNDS;
+    Microsoft::WRL::ComPtr<IUIAutomationTextRange> anchor, suffix;
+    if(end > 0) {
+        // Логический EOF допускается только если между концом DocumentRange и кареткой нет чужого текста.
+        Microsoft::WRL::ComPtr<IUIAutomationTextRange> overflow;
+        context.stage = ContextStage::PrefixClone;
+        context.status = document->Clone(&overflow);
+        if(FAILED(context.status) || !overflow) return false;
+        context.stage = ContextStage::PrefixEnd;
+        context.status = overflow->MoveEndpointByRange(TextPatternRangeEndpoint_Start,
+            document, TextPatternRangeEndpoint_End);
+        if(FAILED(context.status)) return false;
+        context.status = overflow->MoveEndpointByRange(TextPatternRangeEndpoint_End,
+            selection, TextPatternRangeEndpoint_End);
+        if(FAILED(context.status)) return false;
+        BSTR extra = nullptr;
+        context.stage = ContextStage::PrefixRead;
+        context.status = overflow->GetText(1, &extra);
+        const auto extra_length = SysStringLen(extra);
+        SysFreeString(extra);
+        if(FAILED(context.status)) return false;
+        if(extra_length != 0) {
+            context.status = E_BOUNDS;
             return false;
         }
+        context.stage = ContextStage::PrefixClone;
+        context.status = document->Clone(&anchor);
+        if(FAILED(context.status) || !anchor) return false;
+        context.stage = ContextStage::PrefixEnd;
+        context.status = anchor->MoveEndpointByRange(TextPatternRangeEndpoint_Start,
+            document, TextPatternRangeEndpoint_End);
+        if(FAILED(context.status)) return false;
+    } else {
+        context.stage = ContextStage::PrefixClone;
+        context.status = selection->Clone(&anchor);
+        if(FAILED(context.status) || !anchor) return false;
     }
-    if(SUCCEEDED(context.status) && length <= limit) {
-        constexpr UINT kept = 4096;
-        const auto skip = length > kept ? length - kept : 0;
-        context.prefix.assign(value ? value + skip : L"", length - skip);
-        context.prefix_complete = skip == 0;
+    context.stage = ContextStage::PrefixRead;
+    std::wstring bounded;
+    bool complete = false;
+    HRESULT bounded_status = S_OK;
+    bool read_ok = ReadBoundedTail(document, anchor.Get(), FastPrefixWindow,
+                                   bounded, complete, bounded_status);
+    if(read_ok && !complete && NeedsPrefixExpansion(bounded)) {
+        read_ok = ReadBoundedTail(document, anchor.Get(), MaxPrefixWindow,
+                                  bounded, complete, bounded_status);
     }
-    SysFreeString(value);
-    if(FAILED(context.status)) return false;
-    if(length > limit || context.prefix.find(L'\0') != std::wstring::npos) {
-        context.status = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW); return false;
+    if(read_ok) {
+        context.prefix = std::move(bounded);
+        context.prefix_complete = complete;
+    } else if(bounded_status == E_NOTIMPL || bounded_status == E_UNEXPECTED) {
+        // Фолбэк для провайдеров, некорректно реализующих MoveEndpointByUnit.
+        Microsoft::WRL::ComPtr<IUIAutomationTextRange> prefix;
+        context.stage = ContextStage::PrefixClone;
+        context.status = document->Clone(&prefix);
+        if(FAILED(context.status) || !prefix) return false;
+        context.stage = ContextStage::PrefixEnd;
+        context.status = prefix->MoveEndpointByRange(TextPatternRangeEndpoint_End,
+            anchor.Get(), TextPatternRangeEndpoint_End);
+        if(FAILED(context.status)) return false;
+        BSTR value = nullptr;
+        context.stage = ContextStage::PrefixRead;
+        constexpr UINT limit = 64 * 1024;
+        context.status = prefix->GetText(static_cast<int>(limit + 1), &value);
+        const auto length = SysStringLen(value);
+        if(SUCCEEDED(context.status) && length <= limit) {
+            constexpr UINT kept = static_cast<UINT>(MaxPrefixWindow);
+            const auto skip = length > kept ? length - kept : 0;
+            context.prefix.assign(value ? value + skip : L"", length - skip);
+            context.prefix_complete = skip == 0;
+        }
+        SysFreeString(value);
+        if(FAILED(context.status)) return false;
+        if(length > limit || context.prefix.find(L'\0') != std::wstring::npos) {
+            context.status = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW); return false;
+        }
+    } else {
+        context.status = bounded_status;
+        return false;
     }
     if(end > 0) {
         context.logical_eof = true;
@@ -153,7 +258,7 @@ bool ReadAutomationContext(IUIAutomationTextRange* document,
     context.status = suffix->MoveEndpointByRange(TextPatternRangeEndpoint_Start,
         selection, TextPatternRangeEndpoint_End);
     if(FAILED(context.status)) return false;
-    value = nullptr;
+    BSTR value = nullptr;
     context.stage = ContextStage::SuffixRead;
     context.status = suffix->GetText(1, &value);
     const auto suffix_length = SysStringLen(value);

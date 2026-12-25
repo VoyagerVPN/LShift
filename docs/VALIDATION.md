@@ -1,5 +1,15 @@
 # Проверки LShift
 
+## Выпуск 0.1.18 — 2026-12-25
+
+Реализованы постоянная сессия `IUIAutomation` с `CacheRequest` на COM MTA worker, мгновенный выход на `IsPassword`/`!IsEnabled`/`IsReadOnly`, адаптивное ограниченное чтение UIA (`-128` с расширением до `4096` и проверкой пустоты хвоста при логическом EOF), разрешение PID и потока поля от `FocusedWindow` (поддержка UWP `CoreWindow` без проверки имён процессов), перевод ввода слов UIA-пути на `SendInput(VK_BACK + KEYEVENTF_UNICODE)` и нативный fast-path `< WM_USER` (`EM_GETSEL(&start, &end)`, построчный `EM_GETLINE` с обходом мягкого переноса слов, `EM_SETSEL` + `EM_REPLACESEL(TRUE)`).
+
+Полная браузерная матрица `automation-test.mjs --suite full` прошла **121/121** (`0` отказов): пароли и read-only завершаются за `16 мс` (вместо ~670 мс), слово в `contenteditable` — `47 мс`, в `input` — `62 мс`, 160-символьное слово — `406 мс` (`0` промежуточных кадров), выделения 1007/4096 символов — `62–78 мс`.
+
+Нативная матрица `native_tests --own-window` прошла **26/26**, включая автопару `ghbdtn()`, word-wrapped `Edit`, многострочный `RichEdit50W` с проверкой 1-шагового `EM_UNDO` и `>64K` `RichEdit50W` (`72 612` cp). Сквозной прогон `lshift::TextSession::Process` по живым приложениям прошёл на Win11 Notepad `11.26` (`RichEditD2DPT`: CRLF, LF, 12 КБ, Markdown `.md` — все `Converted` за `13.8–29.6 мс` с `1-Undo`), UWP Windows Settings (`CoreWindow`, `Submitted` за `68.7 мс`) и AyuGram (`Qt51519QWindowIcon`, `Submitted` в оба направления за `31.7–34.1 мс`).
+
+Штатная сборка прошла `7/8` наборов CTest (включая `startup_no_shell` и `startup_reannounce` после остановки рабочего экземпляра; `native_text` штатно пропущен без `--own-window`). Три пассивных smoke-запуска `scripts/check-release.ps1` подтвердили Raw Input, трей, worker, отложенный COM и отключённую диагностику; проверены встроенные `LICENSE`/`NOTICE` и девять размеров значка. EXE: `396 288` байт, SHA256 `A9E94E3DCB2574304491F095D8D5A4B7209C90B375434B9A6356BE13797C676E`. Отчёт: `.cache/release-check-v0.1.18.json`.
+
 ## Выпуск 0.1.17 — 2026-11-08
 
 Зависимость исправления слова от журнала клавиш удалена вместе с модулем `recent_input`. Тест слова без истории сначала получил Switched, после изменения — Submitted с ожидаемым текстом и Undo. Текст читается из активного поля и повторно сверяется перед записью. При усечённом начале слишком длинного слова частичная замена запрещена.

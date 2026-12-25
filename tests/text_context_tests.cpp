@@ -149,11 +149,20 @@ int main() {
         std::cout << "PASS middle, beginning and empty editor\n";
         Fixture long_field(std::wstring(5000, L'a') + L" ghbdtn  ", 5009);
         Require(lshift::ReadAutomationContext(long_field.document.Get(), long_field.selection.Get(), context) &&
-            context.prefix.size() == 4096 && context.prefix.ends_with(L" ghbdtn  ") && !context.prefix_complete,
-            "long bounded prefix retains recent word instead of the beginning of the document");
+            context.prefix.size() == 128 && context.prefix.ends_with(L" ghbdtn  ") && !context.prefix_complete,
+            "long bounded prefix retains fast 128-char tail around the recent word");
+        Fixture long_word_160(std::wstring(160, L'a'), 160);
+        Require(lshift::ReadAutomationContext(long_word_160.document.Get(), long_word_160.selection.Get(), context) &&
+            context.prefix.size() == 160 && context.prefix_complete,
+            "word longer than fast 128-char window expands adaptively up to ReadLimit");
+        Fixture huge_doc_word(std::wstring(100000, L'a') + L" ghbdtn  ", 100009);
+        Require(lshift::ReadAutomationContext(huge_doc_word.document.Get(), huge_doc_word.selection.Get(), context) &&
+            context.prefix.size() == 128 && context.prefix.ends_with(L" ghbdtn  ") && !context.prefix_complete,
+            "100K document still reads the trailing word cleanly via bounded tail");
         Fixture oversized(std::wstring(65537, L'a'), 65537);
-        Require(!lshift::ReadAutomationContext(oversized.document.Get(), oversized.selection.Get(), context) &&
-            FAILED(context.status), "oversized provider text cannot be used as a partial prefix");
+        Require(lshift::ReadAutomationContext(oversized.document.Get(), oversized.selection.Get(), context) &&
+            context.prefix.size() == 4096 && !context.prefix_complete,
+            "oversized single word caps at 4096 with prefix_complete=false for safe rejection");
         Fixture stale(L"ghbdtn", -1);
         Require(!lshift::ReadAutomationContext(stale.document.Get(), stale.selection.Get(), context) &&
             context.stage == lshift::ContextStage::Bounds, "caret outside editor is rejected");

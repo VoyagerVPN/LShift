@@ -11,6 +11,7 @@
 #include <optional>
 #include <atomic>
 #include <commctrl.h>
+#include <richedit.h>
 
 namespace {
 constexpr int Unavailable = 77;
@@ -114,6 +115,33 @@ public:
         SendMessageW(edit_, EM_SETSEL, static_cast<WPARAM>(start), static_cast<LPARAM>(end));
         SetFocus(edit_);
     }
+    void WrappedField(const wchar_t* text, std::size_t start, std::size_t end) {
+        if (edit_ != nullptr) DestroyWindow(edit_);
+        edit_ = CreateWindowExW(0, L"Edit", text,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL,
+            10, 10, 75, 110, host_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (edit_ == nullptr) throw std::runtime_error("CreateWindowExW wrapped Edit failed");
+        SendMessageW(edit_, EM_SETSEL, static_cast<WPARAM>(start), static_cast<LPARAM>(end));
+        SetFocus(edit_);
+    }
+    void RichField(const wchar_t* text, std::size_t start, std::size_t end, std::size_t limit = 0) {
+        static const HMODULE rich_module = LoadLibraryW(L"msftedit.dll");
+        if (rich_module == nullptr) throw std::runtime_error("LoadLibraryW msftedit.dll failed");
+        if (edit_ != nullptr) DestroyWindow(edit_);
+        edit_ = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL,
+            10, 10, 450, 110, host_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (edit_ == nullptr) throw std::runtime_error("CreateWindowExW RichEdit50W failed");
+        if (limit != 0) SendMessageW(edit_, EM_EXLIMITTEXT, 0, static_cast<LPARAM>(limit));
+        SendMessageW(edit_, EM_SETTEXTMODE, TM_PLAINTEXT, 0);
+        SetWindowTextW(edit_, text);
+        SendMessageW(edit_, EM_EMPTYUNDOBUFFER, 0, 0);
+        SendMessageW(edit_, EM_SETSEL, static_cast<WPARAM>(start), static_cast<LPARAM>(end));
+        SetFocus(edit_);
+    }
+    void Undo() const noexcept {
+        if (edit_ != nullptr) SendMessageW(edit_, EM_UNDO, 0, 0);
+    }
     [[nodiscard]] bool EstablishForeground() const {
         SetActiveWindow(host_);
         (void)SetForegroundWindow(host_);
@@ -193,8 +221,9 @@ public:
     }
     [[nodiscard]] HWND Host() const noexcept { return host_; }
     [[nodiscard]] std::pair<std::size_t,std::size_t> Selection() const noexcept {
-        const auto selection = static_cast<DWORD>(SendMessageW(edit_, EM_GETSEL, 0, 0));
-        return {LOWORD(selection), HIWORD(selection)};
+        DWORD start = 0, end = 0;
+        SendMessageW(edit_, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+        return {start, end};
     }
 private:
     HWND host_ = nullptr;
@@ -353,7 +382,7 @@ struct WorkerResult {
             Sleep(2);
         }
         const auto selection = fixture.Selection();
-        if(result.text.status != lshift::TextStatus::Submitted || fixture.Text() != expected ||
+        if(result.text.status != lshift::TextStatus::Converted || fixture.Text() != expected ||
             GetKeyboardLayout(GetCurrentThreadId()) != target ||
             selection.first != original.size() || selection.second != original.size()) {
             std::cerr << "FAIL multiword roundtrip cycle " << cycle + 1 << '\n';
@@ -376,7 +405,7 @@ struct QueuedGestureCheck {
 LRESULT CALLBACK QueueFieldProc(HWND window, UINT message, WPARAM wp, LPARAM lp,
                                UINT_PTR, DWORD_PTR data) {
     auto& check = *reinterpret_cast<QueuedGestureCheck*>(data);
-    if(message == WM_GETTEXT && InSendMessage() && check.armed.exchange(false)) {
+    if((message == WM_GETTEXT || message == EM_GETLINE) && InSendMessage() && check.armed.exchange(false)) {
         // Задерживается только чтение собственного поля через внешнюю Win32-границу.
         SetEvent(check.entered);
         WaitForSingleObject(check.release, 150);
@@ -384,6 +413,12 @@ LRESULT CALLBACK QueueFieldProc(HWND window, UINT message, WPARAM wp, LPARAM lp,
     if(message == WM_CHAR) {
         check.russian = check.russian || (wp >= L'А' && wp <= L'я');
         check.latin = check.latin || (wp >= L'A' && wp <= L'Z') || (wp >= L'a' && wp <= L'z');
+    }
+    if(message == EM_REPLACESEL && lp != 0) {
+        for(const wchar_t* cursor = reinterpret_cast<const wchar_t*>(lp); *cursor != L'\0'; ++cursor) {
+            check.russian = check.russian || (*cursor >= L'А' && *cursor <= L'я');
+            check.latin = check.latin || (*cursor >= L'A' && *cursor <= L'Z') || (*cursor >= L'a' && *cursor <= L'z');
+        }
     }
     return DefSubclassProc(window, message, wp, lp);
 }
@@ -492,19 +527,21 @@ int main(int argc, char** argv) {
         bool passed = true;
         passed &= CheckRoundTrips(fixture, desktop);
         passed &= CheckCase("last word", fixture, desktop, 0, L"ghbdtn", 6, 6,
-                            L"привет", lshift::TextStatus::Submitted, true, 6, 0x04190419ULL);
+                            L"привет", lshift::TextStatus::Converted, true, 6, 0x04190419ULL);
+        passed &= CheckCase("auto-pair native word", fixture, desktop, 0, L"ghbdtn()", 6, 6,
+                            L"привет()", lshift::TextStatus::Converted, true, 6, 0x04190419ULL);
         passed &= CheckCase("number-row word", fixture, desktop, 0, L"ghbdtn#", 7, 7,
-                            L"привет№", lshift::TextStatus::Submitted, true, 7, 0x04190419ULL);
+                            L"привет№", lshift::TextStatus::Converted, true, 7, 0x04190419ULL);
         passed &= CheckCase("reverse number sign", fixture, desktop, 0, L"привет№", 7, 7,
-                            L"ghbdtn#", lshift::TextStatus::Submitted, true, 7, 0x04090409ULL);
+                            L"ghbdtn#", lshift::TextStatus::Converted, true, 7, 0x04090409ULL);
         passed &= CheckCase("standalone number sign", fixture, desktop, 0, L"#", 1, 1,
-                            L"№", lshift::TextStatus::Submitted, true, 1, 0x04190419ULL);
+                            L"№", lshift::TextStatus::Converted, true, 1, 0x04190419ULL);
         passed &= CheckCase("standalone punctuation", fixture, desktop, 0, L"?", 1, 1,
-                            L",", lshift::TextStatus::Submitted, true, 1, 0x04190419ULL);
+                            L",", lshift::TextStatus::Converted, true, 1, 0x04190419ULL);
         passed &= CheckCase("symbols-only selection", fixture, desktop, 0, L"# @ $ ^ & .", 0, 11,
                             L"№ \" ; : ? ю", lshift::TextStatus::Converted, true, 11);
         passed &= CheckCase("existing word without history", fixture, desktop, 0, L"ghbdtn", 6, 6,
-                            L"привет", lshift::TextStatus::Submitted, true, 6);
+                            L"привет", lshift::TextStatus::Converted, true, 6);
         passed &= CheckCase("selection takes priority", fixture, desktop, 0,
                             L"ghbdtn vbh", 0, 6, L"привет vbh", lshift::TextStatus::Converted);
         passed &= CheckCase("bilingual selection", fixture, desktop, 0,
@@ -523,14 +560,61 @@ int main(int argc, char** argv) {
                             L"ghbdtn ghbdtn ghbdtn", 7, 13, L"ghbdtn привет ghbdtn",
                             lshift::TextStatus::Converted);
         passed &= CheckCase("caret after trailing spaces", fixture, desktop, 0,
-                            L"ghbdtn  ", 8, 8, L"привет  ", lshift::TextStatus::Submitted,
+                            L"ghbdtn  ", 8, 8, L"привет  ", lshift::TextStatus::Converted,
                             true, 8, 0x04190419ULL);
         passed &= CheckCase("multiline Edit", fixture, desktop, ES_MULTILINE,
-                            L"first\r\nghbdtn", 13, 13, L"first\r\nпривет", lshift::TextStatus::Submitted,
+                            L"first\r\nghbdtn", 13, 13, L"first\r\nпривет", lshift::TextStatus::Converted,
                             true, 13, 0x04190419ULL);
         passed &= CheckCase("reverse conversion with case", fixture, desktop, 0,
-                            L"Привет", 6, 6, L"Ghbdtn", lshift::TextStatus::Submitted,
+                            L"Привет", 6, 6, L"Ghbdtn", lshift::TextStatus::Converted,
                             true, 6, 0x04090409ULL);
+        // Word-wrapped multiline Edit: слово переносится на следующую визуальную строку.
+        {
+            const std::wstring wrapped = L"aaaaaaaaa bbbbbbbbb ghbdtn";
+            fixture.WrappedField(wrapped.c_str(), wrapped.size(), wrapped.size());
+            const bool ok_setup = fixture.FocusMatches() && fixture.SourceLayout(InstalledLayout(0x04090409ULL));
+            const auto res = ok_setup ? Process(fixture, desktop.Get(), true, false) : WorkerResult{};
+            const bool ok = ok_setup && res.text.status == lshift::TextStatus::Converted &&
+                fixture.Text() == L"aaaaaaaaa bbbbbbbbb привет" &&
+                fixture.Selection().first == wrapped.size() && fixture.Selection().second == wrapped.size();
+            std::cerr << (ok ? "PASS " : "FAIL ") << "word-wrapped multiline Edit\n";
+            if (!ok) std::wcerr << L"  detail: " << res.text.detail << L" text=" << fixture.Text() << L'\n';
+            passed &= ok;
+        }
+        // Многострочный RichEdit50W + автопара ghbdtn() + 1-шаговый EM_UNDO.
+        {
+            const std::wstring initial = L"line1\r\nhello ghbdtn()";
+            fixture.RichField(initial.c_str(), 18, 18); // cp=18 (перед "()"), т.к. RichEdit считает \r как 1 cp
+            const bool ok_setup = fixture.FocusMatches() && fixture.SourceLayout(InstalledLayout(0x04090409ULL));
+            const auto res = ok_setup ? Process(fixture, desktop.Get(), true, false) : WorkerResult{};
+            const std::wstring after = fixture.Text();
+            const auto sel = fixture.Selection();
+            fixture.Undo();
+            const std::wstring undone = fixture.Text();
+            const bool ok = ok_setup && res.text.status == lshift::TextStatus::Converted &&
+                after == L"line1\r\nhello привет()" && sel.first == 18 && sel.second == 18 &&
+                undone == initial;
+            std::cerr << (ok ? "PASS " : "FAIL ") << "multiline RichEdit50W auto-pair and 1-Undo\n";
+            if (!ok) std::wcerr << L"  detail: " << res.text.detail << L" after=" << after << L" undone=" << undone << L'\n';
+            passed &= ok;
+        }
+        // >64K RichEdit50W: 32-битный EM_GETSEL(&s,&e) + построчный EM_GETLINE.
+        {
+            std::wstring huge;
+            for (int i = 0; i < 2200; ++i) huge += L"01234567890123456789012345678901\r\n"; // 2200 * 33 cp = 72600 cp
+            const std::size_t expected_cp = 2200U * 33U + 12U;
+            huge += L"hello ghbdtn";
+            fixture.RichField(huge.c_str(), expected_cp, expected_cp, 200000);
+            const bool ok_setup = fixture.FocusMatches() && fixture.SourceLayout(InstalledLayout(0x04090409ULL));
+            const auto res = ok_setup ? Process(fixture, desktop.Get(), true, false) : WorkerResult{};
+            const std::wstring after = fixture.Text();
+            const auto sel = fixture.Selection();
+            const bool ok = ok_setup && res.text.status == lshift::TextStatus::Converted &&
+                after.ends_with(L"\r\nhello привет") && sel.first == expected_cp && sel.second == expected_cp;
+            std::cerr << (ok ? "PASS " : "FAIL ") << ">64K RichEdit50W EM_GETSEL + EM_GETLINE\n";
+            if (!ok) std::wcerr << L"  detail: " << res.text.detail << L" sel=" << sel.first << L'\n';
+            passed &= ok;
+        }
         passed &= CheckCase("password unchanged", fixture, desktop, ES_PASSWORD,
                             L"ghbdtn", 6, 6, L"ghbdtn", lshift::TextStatus::Unsupported);
         passed &= CheckCase("read-only unchanged", fixture, desktop, ES_READONLY,
